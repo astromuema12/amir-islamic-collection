@@ -4,7 +4,8 @@ import { db } from "@/lib/db";
 import { users, sessions } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
-import { getPostLoginPath } from "@/lib/auth";
+import { generateSessionToken, getPostLoginPath } from "@/lib/auth";
+import { buildTwoFactorChallengeCookie } from "@/lib/mfa-challenge";
 
 const OAUTH_STATE_COOKIE = "oauth_state";
 const OAUTH_STATE_MAX_AGE = 600; // 10 minutes
@@ -281,8 +282,41 @@ export async function handleOAuthCallback(
     // Find or create user in database
     const userId = await findOrCreateOAuthUser(profile);
 
+    // Route admins to the admin area using the stored role, never a client value.
+    const [signedInUser] = await db
+      .select({
+        role: users.role,
+        email: users.email,
+        twoFactorEnabled: users.twoFactorEnabled,
+        twoFactorSecret: users.twoFactorSecret,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    // An OAuth login is still only one factor. If the account has 2FA enabled,
+    // hand the browser a short-lived challenge and require the TOTP code on the
+    // login page instead of creating a session here.
+    if (signedInUser?.twoFactorEnabled) {
+      // Fail closed: an enabled flag without a secret is a corrupted account and
+      // must not quietly fall back to single-factor OAuth login.
+      if (!signedInUser.twoFactorSecret) {
+        throw new Error("Two-factor is enabled without a secret");
+      }
+      const challenge = buildTwoFactorChallengeCookie(userId);
+      const response = NextResponse.redirect(
+        new URL("/login?mfa=1", request.url)
+      );
+      response.cookies.set(
+        challenge.name,
+        challenge.value,
+        challenge.options
+      );
+      return response;
+    }
+
     // Create session
-    const sessionToken = uuidv4();
+    const sessionToken = generateSessionToken();
     const expiresAt = new Date(Date.now() + SESSION_MAX_AGE * 1000);
 
     await db.insert(sessions).values({
@@ -291,13 +325,6 @@ export async function handleOAuthCallback(
       token: sessionToken,
       expiresAt,
     });
-
-    // Route admins to the admin area using the stored role, never a client value.
-    const [signedInUser] = await db
-      .select({ role: users.role, email: users.email })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
 
     // Set session cookie and redirect
     const response = NextResponse.redirect(

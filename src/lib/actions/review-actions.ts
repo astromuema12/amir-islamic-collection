@@ -63,15 +63,18 @@ export async function createReview(formData: FormData) {
 
     return { success: true, reviewId };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to submit review" };
+    console.error("[createReview] failed:", error);
+    return { error: "Failed to submit review. Please try again." };
   }
 }
 
 export async function getProductReviews(productId: string) {
+  // Public action: only approved reviews may be returned. Pending reviews are
+  // visible to admins through getPendingReviews instead.
   return await db
     .select()
     .from(reviews)
-    .where(eq(reviews.productId, productId))
+    .where(and(eq(reviews.productId, productId), eq(reviews.isApproved, true)))
     .orderBy(desc(reviews.createdAt));
 }
 
@@ -100,7 +103,8 @@ export async function approveReview(reviewId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to approve review" };
+    console.error(error);
+    return { error: "Failed to approve review" };
   }
 }
 
@@ -129,7 +133,8 @@ export async function setReviewStatus(reviewId: string, isApproved: boolean) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update review" };
+    console.error(error);
+    return { error: "Failed to update review" };
   }
 }
 
@@ -158,6 +163,7 @@ export async function deleteReview(reviewId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete review" };
+    console.error(error);
+    return { error: "Failed to delete review" };
   }
 }

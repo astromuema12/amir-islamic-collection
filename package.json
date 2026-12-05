@@ -15,6 +15,7 @@
     "db:seed": "npx tsx src/lib/db/seed.ts",
     "db:studio": "drizzle-kit studio",
     "db:enable-rls": "npx tsx src/lib/db/enable-rls.ts",
+    "db:harden": "npx tsx src/lib/db/harden.ts",
     "generate:icons": "node scripts/generate-brand-assets.mjs"
   },
   "overrides": {

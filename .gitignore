@@ -37,6 +37,10 @@ yarn-error.log*
 server.log
 server.err
 
+# one-off debug artifacts
+/temp_fix.txt
+/deploy-test.html
+
 # vercel
 .vercel
 

@@ -5,6 +5,7 @@ import { sessions, users } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { isAdminEmail } from "@/lib/constants";
 import { apiLimiter, authLimiter, checkoutLimiter } from "@/lib/rate-limit";
+import { getClientIp } from "@/lib/request-ip";
 import {
   CSRF_COOKIE,
   CSRF_HEADER,
@@ -24,6 +25,9 @@ function withSecurityHeaders(response: NextResponse, nonce: string): NextRespons
   response.headers.set("X-Content-Type-Options", "nosniff");
   response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   response.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  // Allow popups (Paystack inline / OAuth) to keep their opener while still
+  // isolating this document from cross-origin openers.
+  response.headers.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
 
   if (process.env.NODE_ENV === "production") {
     response.headers.set(
@@ -43,6 +47,7 @@ function withSecurityHeaders(response: NextResponse, nonce: string): NextRespons
       "font-src 'self' https://fonts.gstatic.com",
       `connect-src 'self' https://api.paystack.co https://imgproxy.attic.sh https://attic.sh https://res.cloudinary.com${process.env.NODE_ENV === "development" ? " ws://localhost:*" : ""}`,
       "frame-src 'none'",
+      "frame-ancestors 'none'",
       "object-src 'none'",
       "base-uri 'self'",
       "form-action 'self'",
@@ -76,6 +81,10 @@ function needsCsrfValidation(request: NextRequest): boolean {
   if (CSRF_EXCLUDED_ROUTES.includes(pathname)) return false;
   if (request.headers.has("next-action")) return false;
 
+  // Browsers label cross-site requests explicitly. Validate CSRF even when the
+  // Origin/Referer headers are absent (e.g. some fetch modes strip them).
+  if (request.headers.get("sec-fetch-site") === "cross-site") return true;
+
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
   if (!origin && !referer) return false;
@@ -85,10 +94,7 @@ function needsCsrfValidation(request: NextRequest): boolean {
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    request.headers.get("x-real-ip") ||
-    "127.0.0.1";
+  const ip = getClientIp(request.headers);
   const nonce = generateNonce();
 
   // --- CSRF Validation ---

@@ -5,9 +5,9 @@ import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { Eye, EyeOff, Mail, Lock } from "lucide-react"
+import { Eye, EyeOff, Mail, Lock, ShieldCheck } from "lucide-react"
 import { loginSchema, type LoginInput } from "@/lib/validations"
-import { login, resendVerificationEmail } from "@/lib/actions/auth-actions"
+import { login, verifyTwoFactor, resendVerificationEmail } from "@/lib/actions/auth-actions"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -34,16 +34,24 @@ function LoginForm() {
   const [showPassword, setShowPassword] = useState(false)
   const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null)
   const [isResending, setIsResending] = useState(false)
+  const [requiresTwoFactor, setRequiresTwoFactor] = useState(
+    () => searchParams.get("mfa") === "1"
+  )
+  const [twoFactorCode, setTwoFactorCode] = useState("")
+  const [isVerifying, setIsVerifying] = useState(false)
 
   useEffect(() => {
     const error = searchParams.get("error")
     const checkEmail = searchParams.get("check-email")
+    const mfa = searchParams.get("mfa")
     if (error) {
       toast.error(OAUTH_ERRORS[error] || "Authentication failed. Please try again.")
     } else if (checkEmail === "1") {
       toast.success("Account created! Check your email to verify your address.")
+    } else if (mfa === "1") {
+      toast.success("Enter the 6-digit code from your authenticator app.")
     }
-    if (error || checkEmail) router.replace("/login")
+    if (error || checkEmail || mfa) router.replace("/login")
   }, [searchParams, router])
 
   const {
@@ -62,6 +70,12 @@ function LoginForm() {
       formData.append("password", data.password)
 
       const result = await login(formData)
+
+      if ("requiresTwoFactor" in result && result.requiresTwoFactor) {
+        setRequiresTwoFactor(true)
+        toast.success("Enter the 6-digit code from your authenticator app.")
+        return
+      }
 
       if (result.success) {
         toast.success("Welcome back!")
@@ -102,12 +116,86 @@ function LoginForm() {
     }
   }
 
+  async function handleVerifyTwoFactor(e: React.FormEvent) {
+    e.preventDefault()
+    if (!/^\d{6}$/.test(twoFactorCode.trim())) {
+      toast.error("Enter the 6-digit code from your authenticator app.")
+      return
+    }
+    setIsVerifying(true)
+    try {
+      const formData = new FormData()
+      formData.append("code", twoFactorCode.trim())
+      const result = await verifyTwoFactor(formData)
+      if (result.success) {
+        toast.success("Welcome back!")
+        router.push(result.redirectTo || "/")
+        router.refresh()
+      } else {
+        toast.error(
+          typeof result.error === "string"
+            ? result.error
+            : "Verification failed. Please try again."
+        )
+        if ("code" in result && result.code === "MFA_EXPIRED") {
+          setRequiresTwoFactor(false)
+          setTwoFactorCode("")
+        }
+      }
+    } catch {
+      toast.error("An unexpected error occurred")
+    } finally {
+      setIsVerifying(false)
+    }
+  }
+
   return (
     <AuthLayout
-      title="Welcome back"
-      subtitle="Sign in to your account to continue shopping"
+      title={requiresTwoFactor ? "Two-factor verification" : "Welcome back"}
+      subtitle={
+        requiresTwoFactor
+          ? "Enter the code from your authenticator app to finish signing in"
+          : "Sign in to your account to continue shopping"
+      }
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-5">
+      {requiresTwoFactor ? (
+        <form onSubmit={handleVerifyTwoFactor} className="space-y-5">
+          <Input
+            label="Authentication code"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            placeholder="123456"
+            maxLength={6}
+            icon={<ShieldCheck className="h-4 w-4" />}
+            value={twoFactorCode}
+            onChange={(e) =>
+              setTwoFactorCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+            }
+            autoFocus
+          />
+          <Button
+            type="submit"
+            className="w-full"
+            size="lg"
+            isLoading={isVerifying}
+          >
+            {isVerifying ? "Verifying..." : "Verify"}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            className="w-full"
+            onClick={() => {
+              setRequiresTwoFactor(false)
+              setTwoFactorCode("")
+            }}
+          >
+            Back to sign in
+          </Button>
+        </form>
+      ) : (
+        <>
+          <form onSubmit={handleSubmit(onSubmit)} className="space-y-5">
         <Input
           label="Email"
           type="email"
@@ -198,6 +286,8 @@ function LoginForm() {
           Create one
         </Link>
       </p>
+        </>
+      )}
     </AuthLayout>
   )
 }

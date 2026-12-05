@@ -1,8 +1,8 @@
 "use server";
 
-import { getRlsDb } from "@/lib/db";
+import { withRLS } from "@/lib/db/rls";
 import { cart, cartItems, products } from "@/lib/db/schema";
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { normalizeCartQuantities } from "@/lib/cart-validation";
 
@@ -22,16 +22,8 @@ export async function syncCartToDb(items: CartItemInput[]) {
     // Quantities and duplicate lines are validated before any write. Prices
     // are deliberately ignored — the order total is recomputed server-side.
     const validItems = normalizeCartQuantities(items);
-    const rlsDb = getRlsDb();
 
-    await rlsDb.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_id', ${user.id}::text, true)`
-      );
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_role', ${user.role}::text, true)`
-      );
-
+    await withRLS(user, async (tx) => {
       const [existingCart] = await tx
         .select()
         .from(cart)
@@ -90,6 +82,7 @@ export async function syncCartToDb(items: CartItemInput[]) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to sync cart" };
+    console.error("[syncCartToDb] failed:", error);
+    return { error: "Failed to sync cart. Please try again." };
   }
 }

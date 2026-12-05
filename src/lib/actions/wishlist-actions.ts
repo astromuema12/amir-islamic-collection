@@ -42,6 +42,7 @@ export async function syncWishlistToDb(productIds: string[]) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to sync wishlist" };
+    console.error("[syncWishlist] failed:", error);
+    return { error: "Failed to sync wishlist. Please try again." };
   }
 }

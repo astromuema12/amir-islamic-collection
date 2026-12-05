@@ -4,10 +4,19 @@ import { users, sessions } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { compare, hash } from "bcryptjs";
 import { v4 as uuidv4 } from "uuid";
+import { randomBytes } from "crypto";
 import { isAdminEmail } from "@/lib/constants";
 
+/**
+ * Session tokens are bearer credentials, so they are generated from a CSPRNG
+ * (256 bits) rather than a UUID, which only has 122 bits of randomness.
+ */
+export function generateSessionToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
 export async function createSession(userId: string) {
-  const token = uuidv4();
+  const token = generateSessionToken();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
   await db.insert(sessions).values({

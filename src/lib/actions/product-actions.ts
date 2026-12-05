@@ -88,7 +88,8 @@ export async function createProduct(formData: FormData) {
 
     return { success: true, productId: id };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to create product" };
+    console.error(error);
+    return { error: "Failed to create product" };
   }
 }
 
@@ -157,7 +158,8 @@ export async function updateProduct(productId: string, formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update product" };
+    console.error(error);
+    return { error: "Failed to update product" };
   }
 }
 
@@ -180,7 +182,8 @@ export async function deleteProduct(productId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete product" };
+    console.error(error);
+    return { error: "Failed to delete product" };
   }
 }
 
@@ -204,6 +207,10 @@ export async function getProduct(slug: string) {
 }
 
 export async function getProductById(id: string) {
+  // This is an admin-only editor lookup: it returns inactive/unpublished rows
+  // too, so it must not be callable by anonymous clients.
+  const { requireRole } = await import("@/lib/auth");
+  await requireRole("admin", "super_admin");
   return productRepository.getProductById(id);
 }
 
@@ -218,7 +225,8 @@ export async function toggleFeatured(productId: string) {
     updateTag(CACHE_TAGS.products);
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to toggle feature" };
+    console.error(error);
+    return { error: "Failed to toggle feature" };
   }
 }
 
@@ -239,7 +247,8 @@ export async function uploadProductImages(productId: string, images: string[]) {
     updateTag(CACHE_TAGS.products);
     return { success: true, images: updatedImages };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to upload images" };
+    console.error(error);
+    return { error: "Failed to upload images" };
   }
 }
 
@@ -264,7 +273,8 @@ export async function setProductImages(productId: string, images: string[]) {
     updateTag(CACHE_TAGS.products);
     return { success: true, images };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update images" };
+    console.error(error);
+    return { error: "Failed to update images" };
   }
 }
 
@@ -292,6 +302,7 @@ export async function setProductStatus(productId: string, isActive: boolean) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update product status" };
+    console.error(error);
+    return { error: "Failed to update product status" };
   }
 }

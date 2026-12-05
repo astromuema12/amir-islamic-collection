@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { useForm } from "react-hook-form"
@@ -36,11 +36,19 @@ import {
   Bell,
   Mail,
   Smartphone,
+  ShieldCheck,
   AlertTriangle,
   Trash2,
   ExternalLink,
 } from "lucide-react"
-import { deleteAccount, changePassword } from "@/lib/actions/auth-actions"
+import {
+  deleteAccount,
+  changePassword,
+  getTwoFactorStatus,
+  beginTwoFactorSetup,
+  enableTwoFactor,
+  disableTwoFactor,
+} from "@/lib/actions/auth-actions"
 import { useWishlistStore } from "@/store/wishlist-store"
 
 const passwordSchema = z
@@ -63,6 +71,38 @@ export default function SettingsPage() {
   const [smsNotifs, setSmsNotifs] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [deleteLoading, setDeleteLoading] = useState(false)
+  const [twoFactorEnabled, setTwoFactorEnabled] = useState(false)
+  const [twoFactorLoading, setTwoFactorLoading] = useState(true)
+  const [setupOpen, setSetupOpen] = useState(false)
+  const [setupBusy, setSetupBusy] = useState(false)
+  const [setupCode, setSetupCode] = useState("")
+  const [setupData, setSetupData] = useState<{
+    secret: string
+    uri: string
+    issuer: string
+    account: string
+  } | null>(null)
+  const [disableOpen, setDisableOpen] = useState(false)
+  const [disableBusy, setDisableBusy] = useState(false)
+  const [disablePassword, setDisablePassword] = useState("")
+  const [disableCode, setDisableCode] = useState("")
+
+  useEffect(() => {
+    let active = true
+    getTwoFactorStatus()
+      .then((result) => {
+        if (active && "enabled" in result && typeof result.enabled === "boolean") {
+          setTwoFactorEnabled(result.enabled)
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setTwoFactorLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   const {
     register,
@@ -90,6 +130,82 @@ export default function SettingsPage() {
       toast.error("Failed to change password")
     } finally {
       setPasswordLoading(false)
+    }
+  }
+
+  const handleStartTwoFactorSetup = async () => {
+    setSetupBusy(true)
+    try {
+      const result = await beginTwoFactorSetup()
+      if (!("success" in result)) {
+        toast.error(result.error)
+        return
+      }
+      setSetupData({
+        secret: result.secret,
+        uri: result.uri,
+        issuer: result.issuer,
+        account: result.account,
+      })
+      setSetupCode("")
+      setSetupOpen(true)
+    } catch {
+      toast.error("Failed to start two-factor setup")
+    } finally {
+      setSetupBusy(false)
+    }
+  }
+
+  const handleEnableTwoFactor = async () => {
+    if (!/^\d{6}$/.test(setupCode.trim())) {
+      toast.error("Enter the 6-digit code from your authenticator app")
+      return
+    }
+    setSetupBusy(true)
+    try {
+      const fd = new FormData()
+      fd.set("code", setupCode.trim())
+      const result = await enableTwoFactor(fd)
+      if (!("success" in result)) {
+        toast.error(result.error)
+        return
+      }
+      setTwoFactorEnabled(true)
+      setSetupOpen(false)
+      setSetupData(null)
+      setSetupCode("")
+      toast.success("Two-factor authentication enabled")
+    } catch {
+      toast.error("Failed to enable two-factor authentication")
+    } finally {
+      setSetupBusy(false)
+    }
+  }
+
+  const handleDisableTwoFactor = async () => {
+    if (!disablePassword && !/^\d{6}$/.test(disableCode.trim())) {
+      toast.error("Enter your password or a 6-digit authentication code")
+      return
+    }
+    setDisableBusy(true)
+    try {
+      const fd = new FormData()
+      if (disablePassword) fd.set("password", disablePassword)
+      if (disableCode) fd.set("code", disableCode.trim())
+      const result = await disableTwoFactor(fd)
+      if (!("success" in result)) {
+        toast.error(result.error)
+        return
+      }
+      setTwoFactorEnabled(false)
+      setDisableOpen(false)
+      setDisablePassword("")
+      setDisableCode("")
+      toast.success("Two-factor authentication disabled")
+    } catch {
+      toast.error("Failed to disable two-factor authentication")
+    } finally {
+      setDisableBusy(false)
     }
   }
 
@@ -178,6 +294,146 @@ export default function SettingsPage() {
           </CardContent>
         </Card>
       </motion.div>
+
+      <motion.div
+        initial={{ opacity: 0, y: 20 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.05 }}
+      >
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-primary" />
+              Two-Factor Authentication
+            </CardTitle>
+            <CardDescription>
+              Add an extra layer of security with an authenticator app
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="flex flex-col gap-4 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium text-foreground">
+                  {twoFactorLoading
+                    ? "Checking status..."
+                    : twoFactorEnabled
+                      ? "Enabled"
+                      : "Not enabled"}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {twoFactorEnabled
+                    ? "You will be asked for a code from your authenticator app when signing in."
+                    : "Protect your account with a time-based one-time code."}
+                </p>
+              </div>
+              {twoFactorEnabled ? (
+                <Button
+                  variant="outline"
+                  onClick={() => setDisableOpen(true)}
+                  disabled={twoFactorLoading}
+                >
+                  Disable
+                </Button>
+              ) : (
+                <Button
+                  onClick={handleStartTwoFactorSetup}
+                  isLoading={setupBusy}
+                  disabled={twoFactorLoading}
+                >
+                  Enable 2FA
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      </motion.div>
+
+      <Dialog open={setupOpen} onOpenChange={setSetupOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Set up two-factor authentication</DialogTitle>
+            <DialogDescription>
+              Add this account to your authenticator app, then enter the
+              6-digit code to confirm.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                Manual setup key
+              </p>
+              <code className="mt-1 block break-all rounded-md border bg-muted/40 p-2 text-xs">
+                {setupData?.secret || "Generating..."}
+              </code>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Account: {setupData?.account} · Issuer: {setupData?.issuer}
+              </p>
+            </div>
+            <Input
+              label="Authentication code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="123456"
+              maxLength={6}
+              value={setupCode}
+              onChange={(e) =>
+                setSetupCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+              }
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSetupOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={handleEnableTwoFactor} isLoading={setupBusy}>
+              Verify &amp; enable
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={disableOpen} onOpenChange={setDisableOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Disable two-factor authentication</DialogTitle>
+            <DialogDescription>
+              Confirm with your password or a current authenticator code.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <Input
+              label="Password"
+              type="password"
+              placeholder="Enter your password"
+              value={disablePassword}
+              onChange={(e) => setDisablePassword(e.target.value)}
+            />
+            <Input
+              label="Or authentication code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="123456"
+              maxLength={6}
+              value={disableCode}
+              onChange={(e) =>
+                setDisableCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+              }
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDisableOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              onClick={handleDisableTwoFactor}
+              isLoading={disableBusy}
+            >
+              Disable 2FA
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <motion.div
         initial={{ opacity: 0, y: 20 }}

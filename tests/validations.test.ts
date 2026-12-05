@@ -33,12 +33,20 @@ describe("loginSchema", () => {
     }
   });
 
-  it("rejects short password", () => {
+  it("rejects an empty password", () => {
+    const result = loginSchema.safeParse({
+      email: "test@example.com",
+      password: "",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("accepts legacy short passwords so existing accounts can sign in", () => {
     const result = loginSchema.safeParse({
       email: "test@example.com",
       password: "12345",
     });
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
   });
 });
 
@@ -72,6 +80,16 @@ describe("registerSchema", () => {
       email: "john@example.com",
       password: "password123",
       confirmPassword: "password123",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects passwords shorter than 8 characters", () => {
+    const result = registerSchema.safeParse({
+      name: "John",
+      email: "john@example.com",
+      password: "short",
+      confirmPassword: "short",
     });
     expect(result.success).toBe(false);
   });

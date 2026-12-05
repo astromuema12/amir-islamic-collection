@@ -1,6 +1,7 @@
 "use server";
 
-import { db, getRlsDb } from "@/lib/db";
+import { db } from "@/lib/db";
+import { withRLS } from "@/lib/db/rls";
 import {
   users, products, orders, categories, brands, orderItems, addresses,
   sellerProfiles, coupons, blogs, reviews, analytics, settings,
@@ -150,7 +151,7 @@ export async function getAdminDashboard() {
     return {
       error: "server",
       message:
-        error instanceof Error ? error.message : "Failed to load dashboard data.",
+        "Failed to load dashboard data.",
     } as const;
   }
 }
@@ -174,8 +175,18 @@ export async function getUsers(options?: { search?: string; role?: string; page?
 
     const where = conditions.length > 0 ? and(...conditions) : undefined;
 
+    // Explicit columns only: never send the password hash to the client.
     const result = await db
-      .select()
+      .select({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        role: users.role,
+        image: users.image,
+        emailVerified: users.emailVerified,
+        createdAt: users.createdAt,
+        updatedAt: users.updatedAt,
+      })
       .from(users)
       .where(where)
       .orderBy(desc(users.createdAt))
@@ -214,7 +225,8 @@ export async function updateUserRole(userId: string, role: string) {
     revalidatePath("/admin/customers");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update user role" };
+    console.error(error);
+    return { error: "Failed to update user role" };
   }
 }
 
@@ -241,8 +253,7 @@ export async function deleteUser(userId: string) {
       }
     }
 
-    const rlsDb = getRlsDb();
-    await rlsDb.transaction(async (tx) => {
+    await withRLS(admin, async (tx) => {
       const sellerProducts = await tx
         .select({ id: products.id })
         .from(products)
@@ -276,8 +287,8 @@ export async function deleteUser(userId: string) {
     revalidatePath("/admin/dashboard");
     return { success: true, deleted: true };
   } catch (error) {
-    const msg = error instanceof Error ? error.message : "Failed to delete user";
-    return { error: msg };
+    console.error(error);
+    return { error: "Failed to delete user" };
   }
 }
 
@@ -293,7 +304,8 @@ export async function verifySeller(sellerId: string, verified: boolean) {
     revalidatePath("/admin/sellers");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to verify seller" };
+    console.error(error);
+    return { error: "Failed to verify seller" };
   }
 }
 
@@ -416,7 +428,8 @@ export async function manageCategory(formData: FormData) {
     revalidatePath("/admin/categories");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to manage category" };
+    console.error(error);
+    return { error: "Failed to manage category" };
   }
 }
 
@@ -430,7 +443,8 @@ export async function deleteCategory(categoryId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete category" };
+    console.error(error);
+    return { error: "Failed to delete category" };
   }
 }
 
@@ -472,7 +486,8 @@ export async function manageCoupon(formData: FormData) {
     revalidatePath("/admin/coupons");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to manage coupon" };
+    console.error(error);
+    return { error: "Failed to manage coupon" };
   }
 }
 
@@ -485,7 +500,8 @@ export async function deleteCoupon(couponId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete coupon" };
+    console.error(error);
+    return { error: "Failed to delete coupon" };
   }
 }
 
@@ -535,7 +551,8 @@ export async function manageBlog(formData: FormData) {
     revalidatePath("/blog");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to manage blog" };
+    console.error(error);
+    return { error: "Failed to manage blog" };
   }
 }
 
@@ -549,7 +566,8 @@ export async function deleteBlog(blogId: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete blog" };
+    console.error(error);
+    return { error: "Failed to delete blog" };
   }
 }
 
@@ -638,7 +656,8 @@ export async function updateWithdrawalStatus(withdrawalId: string, status: strin
     revalidatePath("/admin/withdrawals");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update withdrawal status" };
+    console.error(error);
+    return { error: "Failed to update withdrawal status" };
   }
 }
 
@@ -665,17 +684,29 @@ export async function updateSettings(formData: FormData) {
     if (formData.has("youtube")) socialLinks.youtube = formData.get("youtube") as string || undefined;
     if (formData.has("whatsapp")) socialLinks.whatsapp = formData.get("whatsapp") as string || undefined;
 
-    const paymentProviders = { ...(existing?.paymentProviders || {}) };
-    if (formData.has("paystackPublicKey") || formData.has("paystackSecretKey")) {
+    // Store public keys only. Secret keys come from environment variables
+    // (PAYSTACK_SECRET_KEY / FLUTTERWAVE_SECRET_KEY) and must never be written
+    // to the database. Rebuilding the object also scrubs any legacy secret keys
+    // that may already be stored.
+    const paymentProviders: {
+      paystack?: { publicKey: string };
+      flutterwave?: { publicKey: string };
+    } = {
+      paystack: existing?.paymentProviders?.paystack
+        ? { publicKey: existing.paymentProviders.paystack.publicKey }
+        : undefined,
+      flutterwave: existing?.paymentProviders?.flutterwave
+        ? { publicKey: existing.paymentProviders.flutterwave.publicKey }
+        : undefined,
+    };
+    if (formData.has("paystackPublicKey")) {
       paymentProviders.paystack = {
         publicKey: (formData.get("paystackPublicKey") as string) || "",
-        secretKey: (formData.get("paystackSecretKey") as string) || "",
       };
     }
-    if (formData.has("flutterwavePublicKey") || formData.has("flutterwaveSecretKey")) {
+    if (formData.has("flutterwavePublicKey")) {
       paymentProviders.flutterwave = {
         publicKey: (formData.get("flutterwavePublicKey") as string) || "",
-        secretKey: (formData.get("flutterwaveSecretKey") as string) || "",
       };
     }
 
@@ -718,7 +749,8 @@ export async function updateSettings(formData: FormData) {
     revalidatePath("/admin/SEO");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update settings" };
+    console.error(error);
+    return { error: "Failed to update settings" };
   }
 }
 
@@ -765,7 +797,8 @@ export async function sendNotification(userId: string, title: string, message: s
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to send notification" };
+    console.error(error);
+    return { error: "Failed to send notification" };
   }
 }
 
@@ -964,7 +997,19 @@ export async function getAdminOrderById(orderId: string) {
     const [order] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
     if (!order) return null;
 
-    const [user] = await db.select().from(users).where(eq(users.id, order.userId)).limit(1);
+    const [user] = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        phone: users.phone,
+        image: users.image,
+        role: users.role,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .where(eq(users.id, order.userId))
+      .limit(1);
     const items = await db
       .select()
       .from(orderItems)
@@ -1004,7 +1049,8 @@ export async function updateOrderStatus(orderId: string, status: string, trackin
     revalidatePath("/admin/orders");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update order status" };
+    console.error(error);
+    return { error: "Failed to update order status" };
   }
 }
 
@@ -1026,7 +1072,8 @@ export async function updatePaymentStatus(orderId: string, paymentStatus: string
     revalidatePath("/admin/orders");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update payment status" };
+    console.error(error);
+    return { error: "Failed to update payment status" };
   }
 }
 
@@ -1097,7 +1144,8 @@ export async function toggleCategoryActive(categoryId: string, isActive: boolean
     revalidatePath("/admin/categories");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to toggle category" };
+    console.error(error);
+    return { error: "Failed to toggle category" };
   }
 }
 
@@ -1158,7 +1206,8 @@ export async function toggleCouponActive(couponId: string, isActive: boolean) {
     revalidatePath("/admin/coupons");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to toggle coupon" };
+    console.error(error);
+    return { error: "Failed to toggle coupon" };
   }
 }
 
@@ -1229,7 +1278,8 @@ export async function toggleBlogPublished(blogId: string, published: boolean) {
     revalidatePath("/blog");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to toggle blog" };
+    console.error(error);
+    return { error: "Failed to toggle blog" };
   }
 }
 
@@ -1305,7 +1355,25 @@ export async function getSettings() {
     await requireAdmin();
 
     const [row] = await db.select().from(settings).where(eq(settings.id, 1)).limit(1);
-    return row ?? null;
+    if (!row) return null;
+
+    // Never return secret keys to the browser. Report whether the env-backed
+    // secrets are configured so the admin UI can show status instead.
+    return {
+      ...row,
+      paymentProviders: {
+        paystack: row.paymentProviders?.paystack
+          ? { publicKey: row.paymentProviders.paystack.publicKey }
+          : undefined,
+        flutterwave: row.paymentProviders?.flutterwave
+          ? { publicKey: row.paymentProviders.flutterwave.publicKey }
+          : undefined,
+      },
+      secretConfigured: {
+        paystack: Boolean(process.env.PAYSTACK_SECRET_KEY),
+        flutterwave: Boolean(process.env.FLUTTERWAVE_SECRET_KEY),
+      },
+    };
   } catch (error) {
     console.error("[admin-actions] getSettings failed:", error);
     return null;
@@ -1350,7 +1418,8 @@ export async function sendBulkNotification(
 
     return { success: true, count: userIds.length };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to send notification" };
+    console.error(error);
+    return { error: "Failed to send notification" };
   }
 }
 
@@ -1566,7 +1635,8 @@ export async function manageRole(formData: FormData) {
     revalidatePath("/admin/roles");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to manage role" };
+    console.error(error);
+    return { error: "Failed to manage role" };
   }
 }
 
@@ -1579,7 +1649,8 @@ export async function deleteRole(roleId: string) {
     revalidatePath("/admin/roles");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to delete role" };
+    console.error(error);
+    return { error: "Failed to delete role" };
   }
 }
 
@@ -1620,6 +1691,7 @@ export async function assignUserRole(userId: string, roleId: string | null) {
     revalidatePath("/admin/roles");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to assign role" };
+    console.error(error);
+    return { error: "Failed to assign role" };
   }
 }

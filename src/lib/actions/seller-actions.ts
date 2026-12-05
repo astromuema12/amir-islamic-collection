@@ -57,7 +57,8 @@ export async function createSellerProfile(formData: FormData) {
 
     return { success: true, storeSlug };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to create seller profile" };
+    console.error(error);
+    return { error: "Failed to create seller profile" };
   }
 }
 
@@ -98,7 +99,8 @@ export async function updateSellerProfile(formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update seller profile" };
+    console.error(error);
+    return { error: "Failed to update seller profile" };
   }
 }
 
@@ -121,8 +123,27 @@ export async function getSellerProfile() {
 }
 
 export async function getSellerProfileBySlug(slug: string) {
+  // This action is reachable from the public storefront, so return only the
+  // public storefront fields. Never expose balance, phone, address or any user
+  // account columns (least of all a password hash).
   const [profile] = await db
-    .select()
+    .select({
+      id: sellerProfiles.id,
+      userId: sellerProfiles.userId,
+      storeName: sellerProfiles.storeName,
+      storeSlug: sellerProfiles.storeSlug,
+      description: sellerProfiles.description,
+      logo: sellerProfiles.logo,
+      banner: sellerProfiles.banner,
+      city: sellerProfiles.city,
+      state: sellerProfiles.state,
+      country: sellerProfiles.country,
+      isVerified: sellerProfiles.isVerified,
+      rating: sellerProfiles.rating,
+      productCount: sellerProfiles.productCount,
+      totalSales: sellerProfiles.totalSales,
+      createdAt: sellerProfiles.createdAt,
+    })
     .from(sellerProfiles)
     .where(eq(sellerProfiles.storeSlug, slug))
     .limit(1);
@@ -130,7 +151,12 @@ export async function getSellerProfileBySlug(slug: string) {
   if (!profile) return null;
 
   const [user] = await db
-    .select()
+    .select({
+      id: users.id,
+      name: users.name,
+      image: users.image,
+      createdAt: users.createdAt,
+    })
     .from(users)
     .where(eq(users.id, profile.userId))
     .limit(1);
@@ -359,7 +385,8 @@ export async function updateSellerOrderStatus(orderId: string, status: string) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to update order status" };
+    console.error(error);
+    return { error: "Failed to update order status" };
   }
 }
 
@@ -407,7 +434,8 @@ export async function initiateWithdrawal(formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to initiate withdrawal" };
+    console.error(error);
+    return { error: "Failed to initiate withdrawal" };
   }
 }
 

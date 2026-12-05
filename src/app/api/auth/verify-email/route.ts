@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from "uuid";
 import { db } from "@/lib/db";
 import { sessions, users, verificationTokens } from "@/lib/db/schema";
 import { sendWelcomeEmail } from "@/lib/resend";
-import { getPostLoginPath } from "@/lib/auth";
+import { generateSessionToken, getPostLoginPath } from "@/lib/auth";
 
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
@@ -58,7 +58,7 @@ export async function GET(request: NextRequest) {
     .set({ emailVerified: true, updatedAt: new Date() })
     .where(eq(users.id, user.id));
 
-  const sessionToken = uuidv4();
+  const sessionToken = generateSessionToken();
   const expiresAt = new Date(Date.now() + SESSION_MAX_AGE);
   await db.insert(sessions).values({
     id: uuidv4(),

@@ -1,6 +1,7 @@
 "use server";
 
-import { db, getRlsDb } from "@/lib/db";
+import { db } from "@/lib/db";
+import { withRLS } from "@/lib/db/rls";
 import {
   users,
   sessions,
@@ -13,7 +14,7 @@ import {
   addresses,
   orders,
 } from "@/lib/db/schema";
-import { eq, and, notInArray, sql } from "drizzle-orm";
+import { eq, and, notInArray } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { hashPassword, verifyPassword, createSession, logout as clearSession, getCurrentUser, getPostLoginPath } from "@/lib/auth";
 import { loginSchema, registerSchema, profileSchema } from "@/lib/validations";
@@ -21,6 +22,17 @@ import { sendEmail } from "@/lib/resend";
 import { revalidatePath } from "next/cache";
 import { headers, cookies } from "next/headers";
 import { rateLimit } from "@/lib/rate-limit";
+import { getClientIp } from "@/lib/request-ip";
+import {
+  buildTotpUri,
+  generateTotpSecret,
+  verifyTotp,
+} from "@/lib/totp";
+import {
+  clearTwoFactorChallenge,
+  issueTwoFactorChallenge,
+  readTwoFactorChallenge,
+} from "@/lib/mfa-challenge";
 
 export type CurrentUser = {
   id: string;
@@ -31,6 +43,16 @@ export type CurrentUser = {
   phone: string | undefined;
   bio: string | undefined;
 } | null;
+
+export type TwoFactorSetupResult =
+  | {
+      success: true;
+      secret: string;
+      uri: string;
+      issuer: string;
+      account: string;
+    }
+  | { error: string };
 
 export async function getCurrentUserAction(): Promise<CurrentUser> {
   const user = await getCurrentUser();
@@ -44,10 +66,6 @@ export async function getCurrentUserAction(): Promise<CurrentUser> {
     phone: user.phone,
     bio: user.bio,
   };
-}
-
-function getIp(hdrs: Headers): string {
-  return hdrs.get("x-forwarded-for")?.split(",")[0]?.trim() || hdrs.get("x-real-ip") || "127.0.0.1";
 }
 
 async function issueEmailVerification(email: string): Promise<boolean> {
@@ -84,8 +102,8 @@ async function issueEmailVerification(email: string): Promise<boolean> {
 export async function register(formData: FormData) {
   try {
     const hdrs = await headers();
-    const ip = getIp(hdrs);
-    const rl = await rateLimit(`register:${ip}`, 3, 3_600_000);
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`register:${ip}`, 3, 3_600_000, { failClosed: true });
     if (!rl.success) return { error: { email: ["Too many registration attempts. Please try again later."] } };
 
     const raw = {
@@ -142,15 +160,16 @@ export async function register(formData: FormData) {
 
     return { success: true, requiresVerification: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Registration failed" };
+    console.error("[auth] register failed:", error);
+    return { error: "Registration failed. Please try again." };
   }
 }
 
 export async function login(formData: FormData) {
   try {
     const hdrs = await headers();
-    const ip = getIp(hdrs);
-    const rl = await rateLimit(`login:${ip}`, 5, 60_000);
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`login:${ip}`, 5, 60_000, { failClosed: true });
     if (!rl.success) return { error: { email: ["Too many login attempts. Please try again later."] } };
 
     const raw = {
@@ -161,6 +180,19 @@ export async function login(formData: FormData) {
     const parsed = loginSchema.safeParse(raw);
     if (!parsed.success) {
       return { error: parsed.error.flatten().fieldErrors };
+    }
+
+    // Per-account limit on top of the per-IP limit so distributed password
+    // guessing against a single account is throttled even across many IPs.
+    const accountKey = parsed.data.email.trim().toLowerCase();
+    const accountRl = await rateLimit(
+      `login-account:${accountKey}`,
+      10,
+      15 * 60_000,
+      { failClosed: true },
+    );
+    if (!accountRl.success) {
+      return { error: { email: ["Too many login attempts. Please try again later."] } };
     }
 
     const [user] = await db
@@ -187,20 +219,275 @@ export async function login(formData: FormData) {
       };
     }
 
+    // Second factor: do not create a session until the TOTP code is verified.
+    // Fail closed if the flag is set without a secret (corrupted state must not
+    // silently downgrade an account to single-factor login).
+    if (user.twoFactorEnabled) {
+      if (!user.twoFactorSecret) {
+        console.error(
+          "[auth] two-factor is enabled without a secret for user",
+          user.id
+        );
+        return {
+          error: "Two-factor authentication is misconfigured. Please contact support.",
+        };
+      }
+      await issueTwoFactorChallenge(user.id);
+      return { success: false as const, requiresTwoFactor: true as const };
+    }
+
     await createSession(user.id);
     revalidatePath("/");
 
     return { success: true, redirectTo: getPostLoginPath(user) };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Login failed" };
+    console.error("[auth] login failed:", error);
+    return { error: "Login failed. Please try again." };
+  }
+}
+
+export async function verifyTwoFactor(formData: FormData) {
+  try {
+    const hdrs = await headers();
+    const ip = getClientIp(hdrs);
+    const ipRl = await rateLimit(`2fa-verify:${ip}`, 10, 60_000, {
+      failClosed: true,
+    });
+    if (!ipRl.success) {
+      return { error: "Too many verification attempts. Please try again later." };
+    }
+
+    const userId = await readTwoFactorChallenge();
+    if (!userId) {
+      return {
+        error: "Your verification session has expired. Please sign in again.",
+        code: "MFA_EXPIRED" as const,
+      };
+    }
+
+    const accountRl = await rateLimit(
+      `2fa-verify-account:${userId}`,
+      10,
+      15 * 60_000,
+      { failClosed: true }
+    );
+    if (!accountRl.success) {
+      return { error: "Too many verification attempts. Please try again later." };
+    }
+
+    const code = String(formData.get("code") || "").trim();
+    if (!/^\d{6}$/.test(code)) {
+      return { error: "Enter the 6-digit code from your authenticator app." };
+    }
+
+    const [user] = await db
+      .select({
+        id: users.id,
+        role: users.role,
+        email: users.email,
+        twoFactorEnabled: users.twoFactorEnabled,
+        twoFactorSecret: users.twoFactorSecret,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    if (!user || !user.twoFactorEnabled || !user.twoFactorSecret) {
+      await clearTwoFactorChallenge();
+      return { error: "Two-factor authentication is not enabled for this account." };
+    }
+
+    if (!verifyTotp(user.twoFactorSecret, code)) {
+      return { error: "Invalid authentication code. Please try again." };
+    }
+
+    await clearTwoFactorChallenge();
+    await createSession(user.id);
+    revalidatePath("/");
+
+    return { success: true, redirectTo: getPostLoginPath(user) };
+  } catch (error) {
+    console.error("[auth] verifyTwoFactor failed:", error);
+    return { error: "Verification failed. Please try again." };
+  }
+}
+
+export async function getTwoFactorStatus() {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return { error: "Unauthorized" as const };
+    const [row] = await db
+      .select({
+        twoFactorEnabled: users.twoFactorEnabled,
+        twoFactorSecret: users.twoFactorSecret,
+      })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    return {
+      enabled: Boolean(row?.twoFactorEnabled && row?.twoFactorSecret),
+    };
+  } catch (error) {
+    console.error("[auth] getTwoFactorStatus failed:", error);
+    return { error: "Failed to load security settings" as const };
+  }
+}
+
+export async function beginTwoFactorSetup(): Promise<TwoFactorSetupResult> {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return { error: "Unauthorized" as const };
+
+    const [current] = await db
+      .select({ twoFactorEnabled: users.twoFactorEnabled })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+
+    if (!current) return { error: "Account not found" as const };
+    if (current.twoFactorEnabled) {
+      return { error: "Two-factor authentication is already enabled." as const };
+    }
+
+    const secret = generateTotpSecret();
+    await db
+      .update(users)
+      .set({ twoFactorSecret: secret, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    const issuer =
+      process.env.NEXT_PUBLIC_APP_NAME || "Amir Islamic Collection";
+    return {
+      success: true as const,
+      secret,
+      uri: buildTotpUri({ secret, accountName: user.email, issuer }),
+      issuer,
+      account: user.email,
+    };
+  } catch (error) {
+    console.error("[auth] beginTwoFactorSetup failed:", error);
+    return {
+      error: "Failed to start two-factor setup. Please try again." as const,
+    };
+  }
+}
+
+export async function enableTwoFactor(formData: FormData) {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return { error: "Unauthorized" as const };
+
+    const hdrs = await headers();
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`2fa-enable:${ip}`, 10, 15 * 60_000, {
+      failClosed: true,
+    });
+    if (!rl.success) {
+      return { error: "Too many attempts. Please try again later." as const };
+    }
+
+    const code = String(formData.get("code") || "").trim();
+    if (!/^\d{6}$/.test(code)) {
+      return {
+        error: "Enter the 6-digit code from your authenticator app." as const,
+      };
+    }
+
+    const [row] = await db
+      .select({ twoFactorSecret: users.twoFactorSecret })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+
+    if (!row?.twoFactorSecret) {
+      return { error: "Start two-factor setup again." as const };
+    }
+    if (!verifyTotp(row.twoFactorSecret, code)) {
+      return { error: "Invalid authentication code. Please try again." as const };
+    }
+
+    await db
+      .update(users)
+      .set({ twoFactorEnabled: true, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    return { success: true as const };
+  } catch (error) {
+    console.error("[auth] enableTwoFactor failed:", error);
+    return {
+      error: "Failed to enable two-factor authentication." as const,
+    };
+  }
+}
+
+export async function disableTwoFactor(formData: FormData) {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return { error: "Unauthorized" as const };
+
+    const hdrs = await headers();
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`2fa-disable:${ip}`, 10, 15 * 60_000, {
+      failClosed: true,
+    });
+    if (!rl.success) {
+      return { error: "Too many attempts. Please try again later." as const };
+    }
+
+    const password = String(formData.get("password") || "");
+    const code = String(formData.get("code") || "").trim();
+
+    const [row] = await db
+      .select({
+        password: users.password,
+        twoFactorEnabled: users.twoFactorEnabled,
+        twoFactorSecret: users.twoFactorSecret,
+      })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+
+    if (!row?.twoFactorEnabled) {
+      return { error: "Two-factor authentication is not enabled." as const };
+    }
+
+    // Accept either the account password or a current TOTP code. OAuth-only
+    // accounts without a password must use the authenticator code.
+    let verified = false;
+    if (password && row.password) {
+      verified = await verifyPassword(password, row.password);
+    }
+    if (!verified && code && row.twoFactorSecret) {
+      verified = verifyTotp(row.twoFactorSecret, code);
+    }
+
+    if (!verified) {
+      return { error: "Incorrect password or authentication code." as const };
+    }
+
+    await db
+      .update(users)
+      .set({
+        twoFactorEnabled: false,
+        twoFactorSecret: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
+
+    return { success: true as const };
+  } catch (error) {
+    console.error("[auth] disableTwoFactor failed:", error);
+    return {
+      error: "Failed to disable two-factor authentication." as const,
+    };
   }
 }
 
 export async function resendVerificationEmail(formData: FormData) {
   try {
     const hdrs = await headers();
-    const ip = getIp(hdrs);
-    const rl = await rateLimit(`resend-verification:${ip}`, 3, 3_600_000);
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`resend-verification:${ip}`, 3, 3_600_000, { failClosed: true });
     if (!rl.success) return { error: "Too many requests. Please try again later." };
 
     const email = String(formData.get("email") || "").trim().toLowerCase();
@@ -230,7 +517,8 @@ export async function resendVerificationEmail(formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to resend verification email" };
+    console.error("[auth] resendVerificationEmail failed:", error);
+    return { error: "Failed to resend verification email. Please try again." };
   }
 }
 
@@ -242,8 +530,8 @@ export async function logout() {
 export async function forgotPassword(formData: FormData) {
   try {
     const hdrs = await headers();
-    const ip = getIp(hdrs);
-    const rl = await rateLimit(`forgot-password:${ip}`, 3, 3_600_000);
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`forgot-password:${ip}`, 3, 3_600_000, { failClosed: true });
     if (!rl.success) return { error: "Too many password reset requests. Please try again later." };
 
     const email = formData.get("email") as string;
@@ -277,22 +565,23 @@ export async function forgotPassword(formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to send reset email" };
+    console.error("[auth] forgotPassword failed:", error);
+    return { error: "Failed to send reset email. Please try again." };
   }
 }
 
 export async function resetPassword(formData: FormData) {
   try {
     const hdrs = await headers();
-    const ip = getIp(hdrs);
-    const rl = await rateLimit(`reset-password:${ip}`, 5, 3_600_000);
+    const ip = getClientIp(hdrs);
+    const rl = await rateLimit(`reset-password:${ip}`, 5, 3_600_000, { failClosed: true });
     if (!rl.success) return { error: "Too many password reset attempts. Please try again later." };
 
     const token = formData.get("token") as string;
     const password = formData.get("password") as string;
 
-    if (!token || !password || password.length < 6) {
-      return { error: "Invalid token or password too short" };
+    if (!token || !password || password.length < 8 || password.length > 128) {
+      return { error: "Invalid token or invalid password (must be 8–128 characters)" };
     }
 
     const [vt] = await db
@@ -326,7 +615,8 @@ export async function resetPassword(formData: FormData) {
     revalidatePath("/login");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Password reset failed" };
+    console.error("[auth] resetPassword failed:", error);
+    return { error: "Password reset failed. Please try again." };
   }
 }
 
@@ -356,7 +646,8 @@ export async function oauthLogin(provider: string) {
     const url = getAuthorizationUrl(provider, state);
     return { url };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to initiate OAuth" };
+    console.error("[auth] oauthLogin failed:", error);
+    return { error: "Failed to initiate sign-in. Please try again." };
   }
 }
 
@@ -365,15 +656,7 @@ export async function deleteAccount() {
     const user = await getCurrentUser();
     if (!user) return { error: "Unauthorized" };
 
-    const rlsDb = getRlsDb();
-    await rlsDb.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_id', ${user.id}::text, true)`
-      );
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_role', ${user.role}, true)`
-      );
-
+    await withRLS(user, async (tx) => {
       // Anonymize the user record so orders remain intact for legal/accounting
       const anonymizedEmail = `deleted-${user.id}@anonymized.invalid`;
       const result = await tx
@@ -435,7 +718,8 @@ export async function deleteAccount() {
     revalidatePath("/admin/customers");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Account deletion failed" };
+    console.error("[auth] deleteAccount failed:", error);
+    return { error: "Account deletion failed. Please try again." };
   } finally {
     // Ensure the session cookie is cleared regardless of any partial failure
     try {
@@ -473,7 +757,8 @@ export async function updateProfile(formData: FormData) {
     revalidatePath("/account");
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Update failed" };
+    console.error("[auth] updateProfile failed:", error);
+    return { error: "Update failed. Please try again." };
   }
 }
 
@@ -488,8 +773,8 @@ export async function changePassword(formData: FormData) {
     if (!currentPassword || !newPassword) {
       return { error: "Current and new password are required" };
     }
-    if (newPassword.length < 8) {
-      return { error: "New password must be at least 8 characters" };
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return { error: "New password must be 8–128 characters" };
     }
 
     // Fetch the stored hash (getCurrentUser doesn't include password)
@@ -520,6 +805,7 @@ export async function changePassword(formData: FormData) {
 
     return { success: true };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Password change failed" };
+    console.error("[auth] changePassword failed:", error);
+    return { error: "Password change failed. Please try again." };
   }
 }

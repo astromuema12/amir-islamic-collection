@@ -13,6 +13,7 @@ export const users = pgTable("users", {
   phone: varchar("phone", { length: 20 }),
   bio: text("bio"),
   twoFactorEnabled: boolean("two_factor_enabled").default(false).notNull(),
+  twoFactorSecret: text("two_factor_secret"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });

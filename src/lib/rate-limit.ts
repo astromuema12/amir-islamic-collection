@@ -25,9 +25,9 @@ function msToDuration(ms: number): `${number} s` | `${number} m` | `${number} h`
 
 const limiterCache = new Map<string, Ratelimit>();
 
-function getLimiter(prefix: string, limit: number, windowMs: number): Ratelimit {
+function getLimiter(prefix: string, limit: number, windowMs: number): Ratelimit | null {
   if (!redis) {
-    return noopLimiter;
+    return null;
   }
   const cacheKey = `${prefix}:${limit}:${windowMs}`;
   let instance = limiterCache.get(cacheKey);
@@ -43,19 +43,41 @@ function getLimiter(prefix: string, limit: number, windowMs: number): Ratelimit 
   return instance;
 }
 
-const noopLimiter = {
-  limit: async () => ({ success: true, limit: Infinity, remaining: Infinity, reset: Date.now() }),
-} as unknown as Ratelimit;
-
 export type RateLimitResult = {
   success: boolean;
   remaining: number;
   resetAt: number;
 };
 
-// Fail open: if Redis is unreachable or misconfigured, allow the request rather
-// than turning a rate-limit outage into a hard failure for the whole app.
-async function safeLimit(limiter: Ratelimit, key: string): Promise<RateLimitResult> {
+type LimitOptions = {
+  /**
+   * When true, a Redis outage denies the request instead of allowing it.
+   * Sensitive endpoints (auth, checkout, uploads) opt into this so an attacker
+   * cannot disable rate limiting by making Redis fail.
+   */
+  failClosed?: boolean;
+};
+
+// If Redis is simply not configured (local dev / preview), allow the request
+// and warn once rather than locking everyone out of the app. A genuine outage
+// against a configured Redis is handled per-call via `failClosed`.
+let warnedUnconfigured = false;
+
+async function safeLimit(
+  limiter: Ratelimit | null,
+  key: string,
+  options?: LimitOptions,
+): Promise<RateLimitResult> {
+  if (!limiter) {
+    if (!warnedUnconfigured) {
+      warnedUnconfigured = true;
+      console.warn(
+        "[rate-limit] Upstash Redis is not configured — rate limiting is disabled.",
+      );
+    }
+    return { success: true, remaining: Infinity, resetAt: Date.now() };
+  }
+
   try {
     const result = await limiter.limit(key);
     return {
@@ -65,9 +87,12 @@ async function safeLimit(limiter: Ratelimit, key: string): Promise<RateLimitResu
     };
   } catch (error) {
     console.error(
-      "[rate-limit] Redis unavailable — allowing request:",
+      "[rate-limit] Redis unavailable:",
       error instanceof Error ? error.message : error,
     );
+    if (options?.failClosed) {
+      return { success: false, remaining: 0, resetAt: Date.now() + 60_000 };
+    }
     return { success: true, remaining: Infinity, resetAt: Date.now() };
   }
 }
@@ -76,25 +101,25 @@ export async function rateLimit(
   key: string,
   limit: number,
   windowMs: number,
+  options?: LimitOptions,
 ): Promise<RateLimitResult> {
-  const limiter = getLimiter("default", limit, windowMs);
-  return safeLimit(limiter, key);
+  return safeLimit(getLimiter("default", limit, windowMs), key, options);
 }
 
 export const apiLimiter = {
   async limit(key: string): Promise<RateLimitResult> {
-    return safeLimit(getLimiter("api", 30, 60_000), key);
+    return safeLimit(getLimiter("api", 30, 60_000), key, { failClosed: true });
   },
 };
 
 export const authLimiter = {
   async limit(key: string): Promise<RateLimitResult> {
-    return safeLimit(getLimiter("auth", 5, 60_000), key);
+    return safeLimit(getLimiter("auth", 5, 60_000), key, { failClosed: true });
   },
 };
 
 export const checkoutLimiter = {
   async limit(key: string): Promise<RateLimitResult> {
-    return safeLimit(getLimiter("checkout", 10, 60_000), key);
+    return safeLimit(getLimiter("checkout", 10, 60_000), key, { failClosed: true });
   },
 };

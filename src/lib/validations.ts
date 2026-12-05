@@ -1,14 +1,25 @@
 import { z } from "zod";
 
+const MAX_PASSWORD_LENGTH = 128;
+
 export const loginSchema = z.object({
   email: z.string().email("Invalid email address"),
-  password: z.string().min(6, "Password must be at least 6 characters"),
+  // Login only guards against empty input so legacy accounts with shorter
+  // passwords can still sign in. New passwords are enforced at registration
+  // and reset time (see registerSchema / resetPassword).
+  password: z
+    .string()
+    .min(1, "Password is required")
+    .max(MAX_PASSWORD_LENGTH, "Password is too long"),
 });
 
 export const registerSchema = z.object({
   name: z.string().min(2, "Name must be at least 2 characters"),
   email: z.string().email("Invalid email address"),
-  password: z.string().min(6, "Password must be at least 6 characters"),
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters")
+    .max(MAX_PASSWORD_LENGTH, "Password is too long"),
   confirmPassword: z.string(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords do not match",

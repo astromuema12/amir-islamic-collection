@@ -1,6 +1,6 @@
 "use server";
 
-import { getRlsDb } from "@/lib/db";
+import { withRLS } from "@/lib/db/rls";
 import { orders, orderItems, products, cart, cartItems, addresses, coupons } from "@/lib/db/schema";
 import { eq, and, inArray, desc, sql } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
@@ -26,6 +26,15 @@ export type CheckoutSuccess = {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type TransactionClient = any;
+
+function firstRow<T>(result: unknown): T | undefined {
+  if (Array.isArray(result)) return result[0] as T;
+  if (result && typeof result === "object" && "rows" in result) {
+    const rows = (result as { rows?: unknown }).rows;
+    if (Array.isArray(rows)) return rows[0] as T;
+  }
+  return undefined;
+}
 
 async function logInventoryConflict(
   tx: TransactionClient,
@@ -77,18 +86,10 @@ export async function createOrder(formData: FormData): Promise<CheckoutSuccess |
       };
     }
 
-    const rlsDb = getRlsDb();
     const orderId = uuidv4();
     const pricing = await getPricingConfig();
 
-    await rlsDb.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_id', ${user.id}::text, true)`
-      );
-      await tx.execute(
-        sql`SELECT set_config('app.current_user_role', ${user.role}::text, true)`
-      );
-
+    await withRLS(user, async (tx) => {
       // Verify the supplied addresses actually belong to the authenticated user
       const addressIds = [
         parsed.data.shippingAddressId,
@@ -139,8 +140,7 @@ export async function createOrder(formData: FormData): Promise<CheckoutSuccess |
       const lockedProducts = await tx
         .select()
         .from(products)
-        .where(inArray(products.id, productIds))
-        .for("update");
+        .where(inArray(products.id, productIds));
 
       const productMap = new Map(lockedProducts.map((p) => [p.id, p]));
 
@@ -190,23 +190,16 @@ export async function createOrder(formData: FormData): Promise<CheckoutSuccess |
 
       for (const item of safeItems) {
         const product = productMap.get(item.productId)!;
-        const newStock = product.stock - item.quantity;
 
-        const stockUpdate = await tx
-          .update(products)
-          .set({
-            stock: newStock,
-            salesCount: (product.salesCount || 0) + item.quantity,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(products.id, item.productId),
-              sql`${products.stock} >= ${item.quantity}`
-            )
-          );
+        // The buyer does not own the product row, so the guarded decrement is
+        // performed by a SECURITY DEFINER function rather than a direct UPDATE
+        // (which row level security would reject).
+        const stockResult = await tx.execute(
+          sql`SELECT app.adjust_product_stock(${item.productId}::uuid, ${-item.quantity}::integer) AS adjusted`
+        );
+        const adjusted = firstRow<{ adjusted: boolean }>(stockResult)?.adjusted;
 
-        if (stockUpdate.rowCount === 0) {
+        if (!adjusted) {
           throw Object.assign(
             new Error(`Sorry, "${product.name}" has just sold out.`),
             { code: "INSUFFICIENT_STOCK" }
@@ -310,7 +303,7 @@ export async function createOrder(formData: FormData): Promise<CheckoutSuccess |
     }
     console.error("[createOrder] Unexpected error:", error);
     return {
-      error: error instanceof Error ? error.message : "Failed to create order",
+      error: "Failed to create order. Please try again.",
       code: "VALIDATION_ERROR",
     };
   }
@@ -332,46 +325,47 @@ export async function createCheckoutAddress(
     const { requireAuth } = await import("@/lib/auth");
     const user = await requireAuth();
 
-    const rlsDb = getRlsDb();
-    const [existing] = await rlsDb
-      .select()
-      .from(addresses)
-      .where(
-        and(
-          eq(addresses.userId, user.id),
-          eq(addresses.street, data.street),
-          eq(addresses.city, data.city)
+    return await withRLS(user, async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(addresses)
+        .where(
+          and(
+            eq(addresses.userId, user.id),
+            eq(addresses.street, data.street),
+            eq(addresses.city, data.city)
+          )
         )
-      )
-      .limit(1);
+        .limit(1);
 
-    if (existing) return { id: existing.id };
+      if (existing) return { id: existing.id };
 
-    const id = uuidv4();
-    await rlsDb.insert(addresses).values({
-      id,
-      userId: user.id,
-      fullName: data.fullName,
-      phone: data.phone,
-      street: data.street,
-      city: data.city,
-      state: data.state,
-      country: data.country,
-      zipCode: data.zipCode,
-      type: data.type || "both",
-      isDefault: false,
+      const id = uuidv4();
+      await tx.insert(addresses).values({
+        id,
+        userId: user.id,
+        fullName: data.fullName,
+        phone: data.phone,
+        street: data.street,
+        city: data.city,
+        state: data.state,
+        country: data.country,
+        zipCode: data.zipCode,
+        type: data.type || "both",
+        isDefault: false,
+      });
+
+      return { id };
     });
-
-    return { id };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to save address" };
+    console.error("[createCheckoutAddress] failed:", error);
+    return { error: "Failed to save address. Please try again." };
   }
 }
 
 export async function getOrders() {
   try {
     const { requireAuth } = await import("@/lib/auth");
-    const { withRLS } = await import("@/lib/db/rls");
     const user = await requireAuth();
 
     return await withRLS(user, async (tx) => {
@@ -398,55 +392,52 @@ export async function getOrders() {
 }
 
 export async function getOrder(orderId: string) {
-  const { requireAuth } = await import("@/lib/auth");
+  const { requireAuth, isAdminUser } = await import("@/lib/auth");
   const user = await requireAuth();
 
-  const { getRlsDb: getDb } = await import("@/lib/db");
-  const dbInstance = getDb();
+  return await withRLS(user, async (tx) => {
+    const [order] = await tx
+      .select()
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1);
 
-  const [order] = await dbInstance
-    .select()
-    .from(orders)
-    .where(eq(orders.id, orderId))
-    .limit(1);
+    if (!order) return null;
 
-  if (!order) return null;
+    if (order.userId !== user.id) {
+      if (!isAdminUser(user)) {
+        if (user.role !== "seller") return null;
 
-  if (order.userId !== user.id) {
-    const { isAdminUser } = await import("@/lib/auth");
-
-    if (!isAdminUser(user)) {
-      if (user.role !== "seller") return null;
-
-      // A seller may only view orders that contain their own products.
-      const [sellerItem] = await dbInstance
-        .select({ id: orderItems.id })
-        .from(orderItems)
-        .innerJoin(products, eq(orderItems.productId, products.id))
-        .where(
-          and(
-            eq(orderItems.orderId, orderId),
-            eq(products.sellerId, user.id)
+        // A seller may only view orders that contain their own products.
+        const [sellerItem] = await tx
+          .select({ id: orderItems.id })
+          .from(orderItems)
+          .innerJoin(products, eq(orderItems.productId, products.id))
+          .where(
+            and(
+              eq(orderItems.orderId, orderId),
+              eq(products.sellerId, user.id)
+            )
           )
-        )
-        .limit(1);
+          .limit(1);
 
-      if (!sellerItem) return null;
+        if (!sellerItem) return null;
+      }
     }
-  }
 
-  const items = await dbInstance
-    .select()
-    .from(orderItems)
-    .where(eq(orderItems.orderId, orderId));
+    const items = await tx
+      .select()
+      .from(orderItems)
+      .where(eq(orderItems.orderId, orderId));
 
-  const [shippingAddress] = await dbInstance
-    .select()
-    .from(addresses)
-    .where(eq(addresses.id, order.shippingAddressId))
-    .limit(1);
+    const [shippingAddress] = await tx
+      .select()
+      .from(addresses)
+      .where(eq(addresses.id, order.shippingAddressId))
+      .limit(1);
 
-  return { ...order, items, shippingAddress: shippingAddress ?? null };
+    return { ...order, items, shippingAddress: shippingAddress ?? null };
+  });
 }
 
 export async function cancelOrder(orderId: string) {
@@ -454,45 +445,44 @@ export async function cancelOrder(orderId: string) {
     const { requireAuth } = await import("@/lib/auth");
     const user = await requireAuth();
 
-    const { getRlsDb: getDb } = await import("@/lib/db");
-    const dbInstance = getDb();
+    return await withRLS(user, async (tx) => {
+      const [order] = await tx
+        .select()
+        .from(orders)
+        .where(eq(orders.id, orderId))
+        .limit(1);
 
-    const [order] = await dbInstance
-      .select()
-      .from(orders)
-      .where(eq(orders.id, orderId))
-      .limit(1);
+      if (!order) return { error: "Order not found" };
+      if (order.userId !== user.id) return { error: "Forbidden" };
+      if (!["pending", "confirmed"].includes(order.status)) {
+        return { error: "Order cannot be cancelled at this stage" };
+      }
 
-    if (!order) return { error: "Order not found" };
-    if (order.userId !== user.id) return { error: "Forbidden" };
-    if (!["pending", "confirmed"].includes(order.status)) {
-      return { error: "Order cannot be cancelled at this stage" };
-    }
+      await tx
+        .update(orders)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(eq(orders.id, orderId));
 
-    await dbInstance
-      .update(orders)
-      .set({ status: "cancelled", updatedAt: new Date() })
-      .where(eq(orders.id, orderId));
+      const items = await tx
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, orderId));
 
-    const items = await dbInstance
-      .select()
-      .from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
+      for (const item of items) {
+        await tx.execute(
+          sql`SELECT app.adjust_product_stock(${item.productId}::uuid, ${item.quantity}::integer)`
+        );
+      }
 
-    for (const item of items) {
-      await dbInstance
-        .update(products)
-        .set({ stock: sql`stock + ${item.quantity}` })
-        .where(eq(products.id, item.productId));
-    }
+      updateTag(CACHE_TAGS.products);
+      revalidatePath(`/orders/${orderId}`);
+      revalidatePath("/orders");
 
-    updateTag(CACHE_TAGS.products);
-    revalidatePath(`/orders/${orderId}`);
-    revalidatePath("/orders");
-
-    return { success: true };
+      return { success: true };
+    });
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to cancel order" };
+    console.error("[cancelOrder] failed:", error);
+    return { error: "Failed to cancel order. Please try again." };
   }
 }
 
@@ -501,27 +491,27 @@ export async function confirmDelivery(orderId: string) {
     const { requireAuth } = await import("@/lib/auth");
     const user = await requireAuth();
 
-    const { getRlsDb: getDb } = await import("@/lib/db");
-    const dbInstance = getDb();
+    return await withRLS(user, async (tx) => {
+      const [order] = await tx
+        .select()
+        .from(orders)
+        .where(eq(orders.id, orderId))
+        .limit(1);
 
-    const [order] = await dbInstance
-      .select()
-      .from(orders)
-      .where(eq(orders.id, orderId))
-      .limit(1);
+      if (!order) return { error: "Order not found" };
+      if (order.userId !== user.id) return { error: "Forbidden" };
+      if (order.status !== "shipped") return { error: "Order has not been shipped yet" };
 
-    if (!order) return { error: "Order not found" };
-    if (order.userId !== user.id) return { error: "Forbidden" };
-    if (order.status !== "shipped") return { error: "Order has not been shipped yet" };
+      await tx
+        .update(orders)
+        .set({ status: "delivered", updatedAt: new Date() })
+        .where(eq(orders.id, orderId));
 
-    await dbInstance
-      .update(orders)
-      .set({ status: "delivered", updatedAt: new Date() })
-      .where(eq(orders.id, orderId));
-
-    revalidatePath(`/orders/${orderId}`);
-    return { success: true };
+      revalidatePath(`/orders/${orderId}`);
+      return { success: true };
+    });
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "Failed to confirm delivery" };
+    console.error("[confirmDelivery] failed:", error);
+    return { error: "Failed to confirm delivery. Please try again." };
   }
 }

@@ -7,6 +7,20 @@ This version has breaking changes — APIs, conventions, and file structure may 
 ## Deployment
 - Before deploying to Vercel, ensure `git config user.email` matches your GitHub account email (`musauedwin2004@gmail.com`).
 - Commits with unmatched emails will be blocked by Vercel.
+- Run `npm run db:migrate`, `npm run db:enable-rls`, then `npm run db:harden` against the target database before deploying schema/security changes. `db:harden` is idempotent.
+
+## Row Level Security
+- `withRLS()` in `src/lib/db/rls.ts` switches the transaction to the restricted `app_rls` role (`NOLOGIN NOINHERIT NOBYPASSRLS`) created by `npm run db:harden`. Without that switch, the owner connection's `BYPASSRLS` makes policies no-ops.
+- `RLS_DB_ROLE` overrides the role name; an empty value disables the switch (not recommended). It defaults to `app_rls`.
+- Cross-owner writes used by checkout/cancel go through `app.adjust_product_stock(uuid, integer)` (SECURITY DEFINER) instead of direct `products` updates.
+- Order visibility uses `app.order_visible_to_current_user(uuid)` / `app.order_owned_by_current_user(uuid)` to avoid recursive RLS policies.
+- If you add a new user-owned table: enable + force RLS in `rls-policies.sql`, add policies, and grant `app_rls` access via the default privileges in `security-hardening.sql`.
+
+## Two-Factor Authentication
+- TOTP implementation is dependency-free in `src/lib/totp.ts` (SHA-1, 6 digits, 30s period, ±1 window).
+- `users.two_factor_secret` is nullable and only trusted when `two_factor_enabled` is true.
+- Login returns `{ requiresTwoFactor: true }` after a correct password; `verifyTwoFactor()` reads a short-lived HMAC-signed `mfa_challenge` cookie (requires `AUTH_SECRET`) before creating the session.
+- Setup/enable/disable actions live in `src/lib/actions/auth-actions.ts`; UI is in the settings page security card. Disabling accepts the account password or a current TOTP code.
 
 ## Legal Pages
 - `/terms` (existing), `/privacy` (existing), `/account-deletion` (added) — all follow the same pattern: server component, `sections` array with `{id, title, icon, content}`, two-column layout with sticky sidebar nav on desktop, hero with gradient bg and breadcrumbs.

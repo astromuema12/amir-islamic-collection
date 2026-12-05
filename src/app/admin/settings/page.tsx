@@ -28,9 +28,7 @@ interface SettingsData {
   youtube: string
   whatsapp: string
   paystackPublicKey: string
-  paystackSecretKey: string
   flutterwavePublicKey: string
-  flutterwaveSecretKey: string
   fromEmail: string
   fromName: string
   freeShippingThreshold: string
@@ -41,7 +39,7 @@ interface SettingsData {
 const EMPTY: SettingsData = {
   siteName: "", siteDescription: "", logo: "", favicon: "", primaryColor: "#059669",
   supportEmail: "", supportPhone: "", facebook: "", twitter: "", instagram: "", youtube: "", whatsapp: "",
-  paystackPublicKey: "", paystackSecretKey: "", flutterwavePublicKey: "", flutterwaveSecretKey: "",
+  paystackPublicKey: "", flutterwavePublicKey: "",
   fromEmail: "", fromName: "", freeShippingThreshold: "", standardRate: "", expressRate: "",
 }
 
@@ -49,6 +47,7 @@ export default function AdminSettingsPage() {
   const [data, setData] = useState<SettingsData>(EMPTY)
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [secretStatus, setSecretStatus] = useState({ paystack: false, flutterwave: false })
 
   const load = useCallback(async () => {
     const settings = await getSettings()
@@ -67,14 +66,16 @@ export default function AdminSettingsPage() {
         youtube: settings.socialLinks?.youtube || "",
         whatsapp: settings.socialLinks?.whatsapp || "",
         paystackPublicKey: settings.paymentProviders?.paystack?.publicKey || "",
-        paystackSecretKey: settings.paymentProviders?.paystack?.secretKey || "",
         flutterwavePublicKey: settings.paymentProviders?.flutterwave?.publicKey || "",
-        flutterwaveSecretKey: settings.paymentProviders?.flutterwave?.secretKey || "",
         fromEmail: settings.emailSettings?.fromEmail || "",
         fromName: settings.emailSettings?.fromName || "",
         freeShippingThreshold: settings.shippingSettings?.freeShippingThreshold ? String(settings.shippingSettings.freeShippingThreshold) : "",
         standardRate: settings.shippingSettings?.standardRate ? String(settings.shippingSettings.standardRate) : "",
         expressRate: settings.shippingSettings?.expressRate ? String(settings.shippingSettings.expressRate) : "",
+      })
+      setSecretStatus({
+        paystack: Boolean(settings.secretConfigured?.paystack),
+        flutterwave: Boolean(settings.secretConfigured?.flutterwave),
       })
     }
     setLoading(false)
@@ -176,8 +177,12 @@ export default function AdminSettingsPage() {
                     <p className="text-xs text-muted-foreground">Primary payment gateway</p>
                   </div>
                 </div>
-                <Input label="Public Key" value={data.paystackPublicKey} onChange={e => set("paystackPublicKey")(e.target.value)} placeholder="pk_test_..." type="password" />
-                <Input label="Secret Key" value={data.paystackSecretKey} onChange={e => set("paystackSecretKey")(e.target.value)} placeholder="sk_test_..." type="password" />
+                <Input label="Public Key" value={data.paystackPublicKey} onChange={e => set("paystackPublicKey")(e.target.value)} placeholder="pk_test_..." type="text" />
+                <p className="text-xs text-muted-foreground">
+                  Secret key: {secretStatus.paystack
+                    ? "configured via environment variable (PAYSTACK_SECRET_KEY)"
+                    : "not configured — set PAYSTACK_SECRET_KEY in the server environment"}
+                </p>
               </div>
               <div className="rounded-lg border p-4 space-y-4">
                 <div className="flex items-center gap-3">
@@ -189,10 +194,14 @@ export default function AdminSettingsPage() {
                     <p className="text-xs text-muted-foreground">Secondary payment gateway</p>
                   </div>
                 </div>
-                <Input label="Public Key" value={data.flutterwavePublicKey} onChange={e => set("flutterwavePublicKey")(e.target.value)} placeholder="FLWPUBK-..." type="password" />
-                <Input label="Secret Key" value={data.flutterwaveSecretKey} onChange={e => set("flutterwaveSecretKey")(e.target.value)} placeholder="FLWSEC-..." type="password" />
+                <Input label="Public Key" value={data.flutterwavePublicKey} onChange={e => set("flutterwavePublicKey")(e.target.value)} placeholder="FLWPUBK-..." type="text" />
+                <p className="text-xs text-muted-foreground">
+                  Secret key: {secretStatus.flutterwave
+                    ? "configured via environment variable (FLUTTERWAVE_SECRET_KEY)"
+                    : "not configured — set FLUTTERWAVE_SECRET_KEY in the server environment"}
+                </p>
               </div>
-              <Button onClick={() => handleSave("Payment", ["paystackPublicKey", "paystackSecretKey", "flutterwavePublicKey", "flutterwaveSecretKey"])} isLoading={saving}>
+              <Button onClick={() => handleSave("Payment", ["paystackPublicKey", "flutterwavePublicKey"])} isLoading={saving}>
                 <Save className="mr-2 h-4 w-4" /> Save Payment Settings
               </Button>
             </CardContent>

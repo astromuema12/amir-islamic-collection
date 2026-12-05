@@ -19,8 +19,10 @@ export const settings = pgTable("settings", {
   seoTitle: varchar("seo_title", { length: 255 }),
   seoDescription: text("seo_description"),
   paymentProviders: json("payment_providers").$type<{
-    paystack?: { publicKey: string; secretKey: string };
-    flutterwave?: { publicKey: string; secretKey: string };
+    // Secret keys live in environment variables only; the optional field is
+    // retained for backwards compatibility with legacy stored payloads.
+    paystack?: { publicKey: string; secretKey?: string };
+    flutterwave?: { publicKey: string; secretKey?: string };
   }>().default({}),
   shippingSettings: json("shipping_settings").$type<{
     freeShippingThreshold?: number;
