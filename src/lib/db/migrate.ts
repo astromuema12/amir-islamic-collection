@@ -6,7 +6,9 @@ async function main() {
   const db = getDb();
   await migrate(db, { migrationsFolder: "./drizzle" });
   console.log("Migration complete");
-  process.exit(0);
+  // Let Node exit naturally. Calling process.exit() here races with the
+  // HTTP client's async handles on Windows and can abort with a libuv
+  // assertion even though the migration succeeded.
 }
 
 main().catch((err) => {
