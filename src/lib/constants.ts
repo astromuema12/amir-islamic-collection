@@ -54,6 +54,7 @@ export const USER_ROLES = {
 const ADMIN_EMAILS = new Set([
   "amirislamiccollections@gmail.com",
   "musauedwin2004@gmail.com",
+  "issajumawabwire@gmail.com",
 ]);
 
 export function isAdminEmail(email?: string | null): boolean {
